@@ -5,10 +5,7 @@ echo.
 pip install -r requirements.txt
 echo.
 
-pyinstaller --noconfirm --onefile --windowed ^
-    --name "BidCrawler" ^
-    --add-data "crawler;crawler" ^
-    main.py
+pyinstaller --noconfirm --onefile --windowed --name "BidCrawler" --add-data "crawler;crawler" main.py
 
 echo.
 echo === 빌드 완료 ===

@@ -129,10 +129,11 @@ class BidCrawlerApp:
     def _crawl_worker(self):
         try:
             cfg = load_config()
-            api_key = cfg.get('api_key', '')
+            api_key = 'a0d67a00df7f77a911db0f0bbb2eac094b33fdae235d074e0cc144627d550eff'
 
             # 나라장터
-            g2b_bids = fetch_g2b_bids(api_key) if api_key else []
+            days = cfg.get('search_days', 7)
+            g2b_bids = fetch_g2b_bids(api_key, days=days)
             g2b_filtered = filter_bids(g2b_bids, cfg=cfg)
 
             # 사립대
@@ -218,6 +219,13 @@ class BidCrawlerApp:
         api_var = tk.StringVar(value=self.config.get('api_key', ''))
         ttk.Entry(api_frame, textvariable=api_var, width=70).pack(fill=tk.X, pady=(4, 12))
 
+        ttk.Label(api_frame, text='조회 기간 (일):').pack(anchor=tk.W)
+        days_var = tk.IntVar(value=self.config.get('search_days', 7))
+        days_frame = ttk.Frame(api_frame)
+        days_frame.pack(fill=tk.X, pady=(4, 12))
+        for d in [3, 7, 14, 30]:
+            ttk.Radiobutton(days_frame, text=f'{d}일', variable=days_var, value=d).pack(side=tk.LEFT, padx=(0, 12))
+
         # === 키워드 탭 ===
         kw_frame = ttk.Frame(notebook, padding=12)
         notebook.add(kw_frame, text='키워드 필터')
@@ -235,6 +243,7 @@ class BidCrawlerApp:
         # === 저장 ===
         def _save():
             self.config['api_key'] = api_var.get().strip()
+            self.config['search_days'] = days_var.get()
             self.config['it_keywords'] = [kw.strip() for kw in it_text.get('1.0', tk.END).strip().split('\n') if kw.strip()]
             self.config['bid_keywords'] = [kw.strip() for kw in bid_text.get('1.0', tk.END).strip().split('\n') if kw.strip()]
             save_config(self.config)
