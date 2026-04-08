@@ -3,25 +3,101 @@ import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext
 import webbrowser
 import threading
-import time
 from datetime import datetime
 
 from config import load_config, save_config, load_history, save_history, save_latest
 from crawler.g2b import fetch_g2b_bids
 from crawler.universities import fetch_university_bids
-from crawler.filter import filter_bids
+from crawler.filter import filter_bids, classify_org, classify_category
 from notifier import notify
+
+
+# 칩 색상
+CHIP_BG_OFF = '#e8e8e8'
+CHIP_FG_OFF = '#555555'
+CHIP_BG_ON = '#1e88e5'
+CHIP_FG_ON = '#ffffff'
+
+
+class ChipBar(ttk.Frame):
+    """다중 선택 칩 그룹. 라벨 + 칩 + 선택 콜백."""
+
+    def __init__(self, parent, label, items, on_change):
+        super().__init__(parent)
+        self.on_change = on_change
+        self.selected = set()  # 빈 set = 전체
+
+        ttk.Label(self, text=label, width=8, anchor=tk.W).pack(side=tk.LEFT, padx=(0, 4))
+
+        self._chips = {}
+        # '전체' 칩 (선택 해제용)
+        self._make_chip('전체', is_all=True)
+        for item in items:
+            self._make_chip(item)
+
+        self._refresh_visual()
+
+    def _make_chip(self, name, is_all=False):
+        btn = tk.Label(
+            self, text=name, padx=10, pady=3,
+            bg=CHIP_BG_OFF, fg=CHIP_FG_OFF,
+            font=('Helvetica', 10), cursor='hand2',
+            relief=tk.FLAT, borderwidth=0,
+        )
+        btn.pack(side=tk.LEFT, padx=2)
+        btn.bind('<Button-1>', lambda e, n=name, a=is_all: self._toggle(n, a))
+        self._chips[name] = btn
+
+    def _toggle(self, name, is_all):
+        if is_all:
+            self.selected.clear()
+        else:
+            if name in self.selected:
+                self.selected.discard(name)
+            else:
+                self.selected.add(name)
+        self._refresh_visual()
+        self.on_change()
+
+    def _refresh_visual(self):
+        for name, btn in self._chips.items():
+            if name == '전체':
+                on = (len(self.selected) == 0)
+            else:
+                on = (name in self.selected)
+            btn.config(
+                bg=CHIP_BG_ON if on else CHIP_BG_OFF,
+                fg=CHIP_FG_ON if on else CHIP_FG_OFF,
+            )
+
+    def matches(self, value):
+        """선택된 칩과 매칭. 빈 set이면 전체 통과."""
+        if not self.selected:
+            return True
+        return value in self.selected
+
+    def update_items(self, items):
+        """칩 목록 동적 갱신 (전체 칩은 유지)."""
+        for name, btn in list(self._chips.items()):
+            if name != '전체':
+                btn.destroy()
+                del self._chips[name]
+        for item in items:
+            self._make_chip(item)
+        # 사라진 항목은 선택 해제
+        self.selected &= set(items)
+        self._refresh_visual()
 
 
 class BidCrawlerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title('대학입찰 크롤러')
-        self.root.geometry('1100x700')
-        self.root.minsize(900, 500)
+        self.root.title('입찰 크롤러')
+        self.root.geometry('1280x780')
+        self.root.minsize(1000, 600)
 
         self.config = load_config()
-        self.bids = []
+        self.bids = []  # 원본 (필터링 전)
         self.is_crawling = False
         self.auto_job = None
         self.last_run_time = None
@@ -30,7 +106,6 @@ class BidCrawlerApp:
         self._build_ui()
         self._load_cached_data()
 
-        # 자동 실행 복원
         if self.config.get('auto_run'):
             self.auto_var.set(True)
             self._schedule_auto()
@@ -50,8 +125,7 @@ class BidCrawlerApp:
 
         ttk.Label(top, text='간격(분):').pack(side=tk.LEFT, padx=(8, 2))
         self.interval_var = tk.StringVar(value=str(self.config.get('interval_minutes', 60)))
-        interval_entry = ttk.Entry(top, textvariable=self.interval_var, width=5)
-        interval_entry.pack(side=tk.LEFT)
+        ttk.Entry(top, textvariable=self.interval_var, width=5).pack(side=tk.LEFT)
 
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=8, fill=tk.Y)
 
@@ -63,10 +137,35 @@ class BidCrawlerApp:
 
         ttk.Button(top, text='⚙ 설정', command=self._open_settings).pack(side=tk.RIGHT)
 
+        # === 칩 필터 영역 ===
+        chips_wrap = ttk.LabelFrame(self.root, text='필터', padding=6)
+        chips_wrap.pack(fill=tk.X, padx=8, pady=(4, 0))
+
+        org_types = self.config.get('org_types', ['대학', '대학병원', '산학협력단', '연구기관', '공공기관', '기타'])
+        category_names = [c['name'] for c in self.config.get('categories', [])] + ['기타']
+
+        self.org_chips = ChipBar(chips_wrap, '기관', org_types, self._refresh_table)
+        self.org_chips.pack(fill=tk.X, pady=2)
+
+        self.cat_chips = ChipBar(chips_wrap, '카테고리', category_names, self._refresh_table)
+        self.cat_chips.pack(fill=tk.X, pady=2)
+
+        dday_items = ['D-1', 'D-3', 'D-7', 'D-14+']
+        self.dday_chips = ChipBar(chips_wrap, '마감', dday_items, self._refresh_table)
+        self.dday_chips.pack(fill=tk.X, pady=2)
+
         # === 테이블 ===
-        cols = ('university', 'title', 'date', 'deadline', 'source')
-        col_names = {'university': '대학명', 'title': '제목', 'date': '등록일', 'deadline': '마감일', 'source': '출처'}
-        col_widths = {'university': 120, 'title': 500, 'date': 100, 'deadline': 140, 'source': 100}
+        cols = ('org_type', 'category', 'organization', 'title', 'dday', 'deadline', 'source')
+        col_names = {
+            'org_type': '기관분류', 'category': '카테고리',
+            'organization': '기관명', 'title': '제목',
+            'dday': 'D-day', 'deadline': '마감일', 'source': '출처',
+        }
+        col_widths = {
+            'org_type': 80, 'category': 90,
+            'organization': 160, 'title': 480,
+            'dday': 60, 'deadline': 140, 'source': 80,
+        }
 
         tree_frame = ttk.Frame(self.root)
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 0))
@@ -74,7 +173,12 @@ class BidCrawlerApp:
         self.tree = ttk.Treeview(tree_frame, columns=cols, show='headings', selectmode='browse')
         for c in cols:
             self.tree.heading(c, text=col_names[c])
-            self.tree.column(c, width=col_widths[c], minwidth=60)
+            self.tree.column(c, width=col_widths[c], minwidth=50)
+
+        # D-day 색상 태그
+        self.tree.tag_configure('urgent', background='#ffe5e5')   # D-1
+        self.tree.tag_configure('soon', background='#fff5e0')     # D-3
+        self.tree.tag_configure('new', foreground='#1e88e5')      # 새 공고
 
         vsb = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
@@ -89,7 +193,6 @@ class BidCrawlerApp:
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
     def _load_cached_data(self):
-        """이전에 저장된 데이터 로드."""
         from config import load_json, LATEST_FILE
         cached = load_json(LATEST_FILE)
         if cached:
@@ -97,24 +200,107 @@ class BidCrawlerApp:
             self._refresh_table()
             self.status_var.set(f'캐시 데이터 로드: {len(cached)}건')
 
+    @staticmethod
+    def _parse_deadline(s):
+        if not s:
+            return None
+        for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+        return None
+
+    @classmethod
+    def _dday_label(cls, deadline_str):
+        dt = cls._parse_deadline(deadline_str)
+        if not dt:
+            return ''
+        days = (dt.date() - datetime.now().date()).days
+        if days < 0:
+            return '종료'
+        if days == 0:
+            return 'D-day'
+        return f'D-{days}'
+
+    @staticmethod
+    def _dday_bucket(deadline_str):
+        """필터링용 D-day 버킷."""
+        dt = BidCrawlerApp._parse_deadline(deadline_str)
+        if not dt:
+            return None
+        days = (dt.date() - datetime.now().date()).days
+        if days < 0:
+            return None
+        if days <= 1:
+            return 'D-1'
+        if days <= 3:
+            return 'D-3'
+        if days <= 7:
+            return 'D-7'
+        return 'D-14+'
+
+    def _filtered_bids(self):
+        """현재 칩 선택 기준으로 필터링."""
+        result = []
+        for bid in self.bids:
+            org_type = bid.get('org_type') or classify_org(bid.get('organization') or bid.get('university', ''))
+            category = bid.get('category') or classify_category(bid.get('title', ''), bid.get('description', ''))
+
+            if not self.org_chips.matches(org_type):
+                continue
+            if not self.cat_chips.matches(category):
+                continue
+
+            # D-day 필터: 빈 마감일은 마감 칩이 켜져있을 때만 제외
+            if self.dday_chips.selected:
+                bucket = self._dday_bucket(bid.get('deadline', ''))
+                if bucket is None or bucket not in self.dday_chips.selected:
+                    continue
+
+            result.append(bid)
+
+        # 마감 임박순 정렬 (마감일 없는 건 뒤로)
+        def sort_key(b):
+            dt = self._parse_deadline(b.get('deadline', ''))
+            return (dt is None, dt or datetime.max)
+        result.sort(key=sort_key)
+        return result
+
     def _refresh_table(self):
         self.tree.delete(*self.tree.get_children())
-        for bid in self.bids:
+        filtered = self._filtered_bids()
+
+        for bid in filtered:
+            org = bid.get('organization') or bid.get('university', '')
+            org_type = bid.get('org_type') or classify_org(org)
+            category = bid.get('category') or classify_category(bid.get('title', ''), bid.get('description', ''))
+            dday = self._dday_label(bid.get('deadline', ''))
+
+            tags = []
+            if dday in ('D-day', 'D-1'):
+                tags.append('urgent')
+            elif dday in ('D-2', 'D-3'):
+                tags.append('soon')
+
             self.tree.insert('', tk.END, values=(
-                bid.get('university', ''),
+                org_type, category, org,
                 bid.get('title', ''),
-                bid.get('date', ''),
+                dday,
                 bid.get('deadline', ''),
                 bid.get('source', ''),
-            ))
+            ), tags=tags)
+
+        self.status_var.set(f'표시: {len(filtered)} / 전체: {len(self.bids)}건')
 
     def _on_double_click(self, event):
         sel = self.tree.selection()
         if not sel:
             return
         idx = self.tree.index(sel[0])
-        if 0 <= idx < len(self.bids):
-            url = self.bids[idx].get('url', '')
+        filtered = self._filtered_bids()
+        if 0 <= idx < len(filtered):
+            url = filtered[idx].get('url', '')
             if url:
                 webbrowser.open(url)
 
@@ -129,14 +315,14 @@ class BidCrawlerApp:
     def _crawl_worker(self):
         try:
             cfg = load_config()
-            api_key = 'a0d67a00df7f77a911db0f0bbb2eac094b33fdae235d074e0cc144627d550eff'
+            api_key = cfg.get('api_key', '') or 'a0d67a00df7f77a911db0f0bbb2eac094b33fdae235d074e0cc144627d550eff'
 
-            # 나라장터
+            # 나라장터 (전체 입찰 → IT 키워드 + 블랙리스트)
             days = cfg.get('search_days', 7)
             g2b_bids = fetch_g2b_bids(api_key, days=days)
-            g2b_filtered = filter_bids(g2b_bids, cfg=cfg)
+            g2b_filtered = filter_bids(g2b_bids, match_any=False, cfg=cfg)
 
-            # 사립대
+            # 사립대 게시판 (IT AND 입찰)
             uni_bids = fetch_university_bids()
             uni_filtered = filter_bids(uni_bids, match_any=True, cfg=cfg)
 
@@ -147,19 +333,14 @@ class BidCrawlerApp:
             new_bids = [b for b in all_bids if b.get('id', '') not in prev_ids]
             self.new_count = len(new_bids)
 
-            # 저장
             save_latest(all_bids)
             save_history(all_bids)
 
             self.bids = all_bids
             self.last_run_time = datetime.now()
 
-            # 알림
             if new_bids:
-                notify(
-                    '새 대학 입찰공고',
-                    f'{len(new_bids)}건의 새 공고가 등록되었습니다.',
-                )
+                notify('새 입찰공고', f'{len(new_bids)}건의 새 공고가 등록되었습니다.')
 
             self.root.after(0, self._on_crawl_done, None)
         except Exception as e:
@@ -172,7 +353,6 @@ class BidCrawlerApp:
             self.status_var.set(f'에러: {error}')
         else:
             now_str = self.last_run_time.strftime('%H:%M:%S') if self.last_run_time else '-'
-            self.status_var.set(f'완료 - {len(self.bids)}건 (나라장터+대학) | {now_str}')
             self.last_run_label.config(text=f'마지막 실행: {now_str}')
             self.new_count_label.config(text=f'새 공고: {self.new_count}건')
             self._refresh_table()
@@ -204,7 +384,7 @@ class BidCrawlerApp:
     def _open_settings(self):
         win = tk.Toplevel(self.root)
         win.title('설정')
-        win.geometry('600x500')
+        win.geometry('640x560')
         win.transient(self.root)
         win.grab_set()
 
@@ -231,14 +411,23 @@ class BidCrawlerApp:
         notebook.add(kw_frame, text='키워드 필터')
 
         ttk.Label(kw_frame, text='IT 키워드 (한 줄에 하나):').pack(anchor=tk.W)
-        it_text = scrolledtext.ScrolledText(kw_frame, height=8, width=50)
+        it_text = scrolledtext.ScrolledText(kw_frame, height=6, width=50)
         it_text.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
         it_text.insert('1.0', '\n'.join(self.config.get('it_keywords', [])))
 
         ttk.Label(kw_frame, text='입찰 키워드 (한 줄에 하나):').pack(anchor=tk.W)
-        bid_text = scrolledtext.ScrolledText(kw_frame, height=6, width=50)
+        bid_text = scrolledtext.ScrolledText(kw_frame, height=4, width=50)
         bid_text.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
         bid_text.insert('1.0', '\n'.join(self.config.get('bid_keywords', [])))
+
+        # === 블랙리스트 탭 ===
+        bl_frame = ttk.Frame(notebook, padding=12)
+        notebook.add(bl_frame, text='블랙리스트')
+
+        ttk.Label(bl_frame, text='제외 키워드 (한 줄에 하나):').pack(anchor=tk.W)
+        bl_text = scrolledtext.ScrolledText(bl_frame, height=15, width=50)
+        bl_text.pack(fill=tk.BOTH, expand=True, pady=(4, 8))
+        bl_text.insert('1.0', '\n'.join(self.config.get('blacklist_keywords', [])))
 
         # === 저장 ===
         def _save():
@@ -246,6 +435,7 @@ class BidCrawlerApp:
             self.config['search_days'] = days_var.get()
             self.config['it_keywords'] = [kw.strip() for kw in it_text.get('1.0', tk.END).strip().split('\n') if kw.strip()]
             self.config['bid_keywords'] = [kw.strip() for kw in bid_text.get('1.0', tk.END).strip().split('\n') if kw.strip()]
+            self.config['blacklist_keywords'] = [kw.strip() for kw in bl_text.get('1.0', tk.END).strip().split('\n') if kw.strip()]
             save_config(self.config)
             messagebox.showinfo('설정', '저장되었습니다.', parent=win)
             win.destroy()

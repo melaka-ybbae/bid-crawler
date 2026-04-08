@@ -4,6 +4,7 @@ import hashlib
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
+from crawler.filter import classify_org, classify_category
 
 UNIVERSITIES = [
     # === 정적 HTML 크롤링 가능 ===
@@ -111,7 +112,10 @@ def _parse_generic(html, base_url, uni_name):
             date = _extract_date(row.get_text())
             results.append({
                 'source': uni_name,
-                'university': uni_name,
+                'organization': uni_name,
+                'university': uni_name,  # 호환성
+                'org_type': classify_org(uni_name),
+                'category': classify_category(title),
                 'title': title,
                 'description': '',
                 'url': href or base_url,
