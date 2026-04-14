@@ -4,6 +4,8 @@ from tkinter import ttk, messagebox, scrolledtext
 import webbrowser
 import threading
 from datetime import datetime
+from PIL import Image, ImageDraw
+import pystray
 
 from config import load_config, save_config, load_history, save_history, save_latest
 from crawler.g2b import fetch_g2b_bids
@@ -103,8 +105,14 @@ class BidCrawlerApp:
         self.last_run_time = None
         self.new_count = 0
 
+        self.tray_icon = None
+
         self._build_ui()
         self._load_cached_data()
+        self._setup_tray()
+
+        # X 버튼 → 트레이 최소화
+        self.root.protocol('WM_DELETE_WINDOW', self._minimize_to_tray)
 
         if self.config.get('auto_run'):
             self.auto_var.set(True)
@@ -155,15 +163,17 @@ class BidCrawlerApp:
         self.dday_chips.pack(fill=tk.X, pady=2)
 
         # === 테이블 ===
-        cols = ('org_type', 'category', 'organization', 'title', 'dday', 'deadline', 'source')
+        cols = ('org_type', 'category', 'organization', 'title', 'amount', 'dday', 'deadline', 'source')
         col_names = {
             'org_type': '기관분류', 'category': '카테고리',
             'organization': '기관명', 'title': '제목',
+            'amount': '금액(만원)',
             'dday': 'D-day', 'deadline': '마감일', 'source': '출처',
         }
         col_widths = {
             'org_type': 80, 'category': 90,
-            'organization': 160, 'title': 480,
+            'organization': 160, 'title': 400,
+            'amount': 100,
             'dday': 60, 'deadline': 140, 'source': 80,
         }
 
@@ -173,7 +183,8 @@ class BidCrawlerApp:
         self.tree = ttk.Treeview(tree_frame, columns=cols, show='headings', selectmode='browse')
         for c in cols:
             self.tree.heading(c, text=col_names[c])
-            self.tree.column(c, width=col_widths[c], minwidth=50)
+            anchor = tk.E if c == 'amount' else tk.W
+            self.tree.column(c, width=col_widths[c], minwidth=50, anchor=anchor)
 
         # D-day 색상 태그
         self.tree.tag_configure('urgent', background='#ffe5e5')   # D-1
@@ -192,13 +203,63 @@ class BidCrawlerApp:
         status_bar = ttk.Label(self.root, textvariable=self.status_var, relief=tk.SUNKEN, anchor=tk.W, padding=4)
         status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
+    def _create_tray_icon_image(self):
+        """트레이용 아이콘 이미지 생성 (16x16 파란 원)."""
+        img = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse([4, 4, 60, 60], fill='#1e88e5')
+        draw.text((20, 16), 'B', fill='white')
+        return img
+
+    def _setup_tray(self):
+        """시스템 트레이 아이콘 설정."""
+        menu = pystray.Menu(
+            pystray.MenuItem('열기', self._restore_from_tray, default=True),
+            pystray.MenuItem('종료', self._quit_app),
+        )
+        self.tray_icon = pystray.Icon(
+            'BidCrawler', self._create_tray_icon_image(),
+            '입찰 크롤러', menu,
+        )
+
+    def _minimize_to_tray(self):
+        """창을 숨기고 트레이로 최소화."""
+        self.root.withdraw()
+        if self.tray_icon and not self.tray_icon.visible:
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def _restore_from_tray(self, icon=None, item=None):
+        """트레이에서 창 복원."""
+        if self.tray_icon:
+            self.tray_icon.stop()
+        self.root.after(0, self._show_window)
+
+    def _show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _quit_app(self, icon=None, item=None):
+        """트레이에서 완전 종료."""
+        if self.tray_icon:
+            self.tray_icon.stop()
+        self.root.after(0, self.root.destroy)
+
     def _load_cached_data(self):
         from config import load_json, LATEST_FILE
         cached = load_json(LATEST_FILE)
         if cached:
-            self.bids = cached
+            # 마감 지난 공고 제외
+            now = datetime.now()
+            alive = []
+            for bid in cached:
+                dl = self._parse_deadline(bid.get('deadline', ''))
+                if dl and dl < now:
+                    continue
+                alive.append(bid)
+            self.bids = alive
             self._refresh_table()
-            self.status_var.set(f'캐시 데이터 로드: {len(cached)}건')
+            self.status_var.set(f'캐시 데이터 로드: {len(alive)}건 (만료 {len(cached) - len(alive)}건 제외)')
 
     @staticmethod
     def _parse_deadline(s):
@@ -283,9 +344,18 @@ class BidCrawlerApp:
             elif dday in ('D-2', 'D-3'):
                 tags.append('soon')
 
+            # 금액 표시: 만원 단위, 콤마 포맷
+            raw_amt = bid.get('amount', 0) or 0
+            if raw_amt:
+                amt_man = int(raw_amt) // 10000
+                amount_str = f'{amt_man:,}' if amt_man else '-'
+            else:
+                amount_str = '-'
+
             self.tree.insert('', tk.END, values=(
                 org_type, category, org,
                 bid.get('title', ''),
+                amount_str,
                 dday,
                 bid.get('deadline', ''),
                 bid.get('source', ''),

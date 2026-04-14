@@ -3,7 +3,13 @@
     "allow": [
       "mcp__serena__get_symbols_overview",
       "mcp__serena__activate_project",
-      "mcp__serena__check_onboarding_performed"
+      "mcp__serena__check_onboarding_performed",
+      "Bash(pip install -r requirements.txt)",
+      "Bash(pip install pystray pillow)",
+      "Bash(pip install Pillow pystray)",
+      "Bash(pip install Pillow)",
+      "Bash(python -c \"import PIL; print\\(PIL.__file__\\)\")",
+      "Bash(pyinstaller build.spec --clean -y)"
     ]
   }
 }

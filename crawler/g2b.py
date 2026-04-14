@@ -78,6 +78,11 @@ def _parse_items(item_list):
         title = item.get('bidNtceNm', '') or ''
         desc = item.get('bidNtceDtl', '') or ''
 
+        # 금액: 배정예산 > 추정가격 순으로 사용
+        budget = item.get('asignBdgtAmt', 0) or 0
+        presmt = item.get('presmptPrce', 0) or 0
+        amount = int(budget) if budget else int(presmt) if presmt else 0
+
         results.append({
             'source': '나라장터',
             'organization': org,
@@ -87,6 +92,7 @@ def _parse_items(item_list):
             'title': title,
             'description': desc,
             'bidNo': bid_no,
+            'amount': amount,
             'deadline': deadline_str,
             'url': item.get('bidNtceDtlUrl', '') or f'https://www.g2b.go.kr/pt/menu/selectSubFrame.do?framesrc=/pt/menu/frameTgong.do?bid={bid_no}',
             'date': item.get('bidNtceDt', '') or item.get('rgstDt', '') or '',

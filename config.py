@@ -12,7 +12,7 @@ DEFAULT_CONFIG = {
     'api_key': '',
     'auto_run': False,
     'interval_minutes': 60,
-    'search_days': 7,
+    'search_days': 30,
     # IT/SW 관련 키워드 (한 번이라도 매칭되면 IT 입찰로 판단)
     # 영문 약어는 단어 경계로 매칭됨 (IT, AI, SW 등은 단어 단위)
     'it_keywords': [
